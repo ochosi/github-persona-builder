@@ -1,0 +1,15 @@
+# This file is normally created by running the setup script:
+#
+#   python setup.py
+#
+# You can also create persona-config.json manually using the structure below.
+
+{
+  "org": "your-github-org",
+  "users": ["user1", "user2"],
+  "output_dir": "your-github-org-contributions",
+  "max_reviews": 0,
+  "max_issues": 0,
+  "max_authored_prs": 0,
+  "concurrency": 4
+}
