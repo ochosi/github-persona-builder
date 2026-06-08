@@ -113,13 +113,20 @@ class TestParseArgs:
         assert args.username == "alice"
         assert args.org == "myorg"
 
+    def test_config_flag(self):
+        args = cc.parse_args(["--config", "persona-config.json", "--token", "ghp_x"])
+        assert args.config == "persona-config.json"
+        assert args.username is None
+        assert args.org is None
+
     def test_defaults(self):
         args = cc.parse_args(["alice", "myorg"])
-        assert args.max_reviews == 200
-        assert args.max_issues == 200
-        assert args.max_authored_prs == 50
+        assert args.max_reviews == 0
+        assert args.max_issues == 0
+        assert args.max_authored_prs == 0
         assert args.concurrency == 4
         assert args.output_dir is None
+        assert args.config is None
 
     def test_custom_flags(self):
         args = cc.parse_args([
@@ -304,6 +311,119 @@ class TestMain:
         monkeypatch.delenv("GITHUB_TOKEN", raising=False)
         with pytest.raises(SystemExit):
             cc.main(["testuser", "testorg"])
+
+    def test_exits_without_username_or_config(self, monkeypatch):
+        monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+        with pytest.raises(SystemExit):
+            cc.main(["--token", "ghp_fake"])
+
+
+# ── load_config tests ────────────────────────────────────────────────
+
+
+class TestLoadConfig:
+    def test_loads_valid_config(self, tmp_path):
+        import json
+        config = {
+            "org": "acme",
+            "users": ["alice", "bob"],
+            "output_dir": "acme-out",
+            "max_reviews": 100,
+        }
+        path = tmp_path / "config.json"
+        path.write_text(json.dumps(config))
+
+        loaded = cc.load_config(str(path))
+        assert loaded["org"] == "acme"
+        assert loaded["users"] == ["alice", "bob"]
+
+    def test_exits_on_missing_file(self):
+        with pytest.raises(SystemExit):
+            cc.load_config("/nonexistent/config.json")
+
+    def test_exits_on_missing_org(self, tmp_path):
+        import json
+        path = tmp_path / "config.json"
+        path.write_text(json.dumps({"users": ["alice"]}))
+        with pytest.raises(SystemExit):
+            cc.load_config(str(path))
+
+    def test_exits_on_missing_users(self, tmp_path):
+        import json
+        path = tmp_path / "config.json"
+        path.write_text(json.dumps({"org": "acme"}))
+        with pytest.raises(SystemExit):
+            cc.load_config(str(path))
+
+    def test_exits_on_empty_users(self, tmp_path):
+        import json
+        path = tmp_path / "config.json"
+        path.write_text(json.dumps({"org": "acme", "users": []}))
+        with pytest.raises(SystemExit):
+            cc.load_config(str(path))
+
+
+# ── config-based main tests ──────────────────────────────────────────
+
+
+class TestMainWithConfig:
+    def test_collects_for_all_users_in_config(self, tmp_path, monkeypatch):
+        import json
+
+        monkeypatch.chdir(tmp_path)
+
+        config = {
+            "org": "acme",
+            "users": ["alice", "bob"],
+            "output_dir": str(tmp_path / "acme-out"),
+            "max_reviews": 100,
+            "max_issues": 80,
+            "max_authored_prs": 20,
+            "concurrency": 2,
+        }
+        config_path = tmp_path / "persona-config.json"
+        config_path.write_text(json.dumps(config))
+
+        with (
+            patch("collect_contributions.Github"),
+            patch.object(cc, "collect_pr_reviews") as m_reviews,
+            patch.object(cc, "collect_authored_issues") as m_issues,
+            patch.object(cc, "collect_authored_prs") as m_prs,
+        ):
+            cc.main(["--config", str(config_path), "--token", "ghp_fake"])
+
+        assert m_reviews.call_count == 2
+        assert m_issues.call_count == 2
+        assert m_prs.call_count == 2
+
+        alice_reviews_call = m_reviews.call_args_list[0]
+        assert alice_reviews_call[0][1] == "alice"
+        assert alice_reviews_call[0][2] == "acme"
+        assert alice_reviews_call[1]["max_items"] == 100
+
+        bob_reviews_call = m_reviews.call_args_list[1]
+        assert bob_reviews_call[0][1] == "bob"
+
+    def test_uses_cli_defaults_when_config_omits_params(self, tmp_path, monkeypatch):
+        import json
+
+        monkeypatch.chdir(tmp_path)
+
+        config = {"org": "acme", "users": ["alice"]}
+        config_path = tmp_path / "config.json"
+        config_path.write_text(json.dumps(config))
+
+        with (
+            patch("collect_contributions.Github"),
+            patch.object(cc, "collect_pr_reviews") as m_reviews,
+            patch.object(cc, "collect_authored_issues") as m_issues,
+            patch.object(cc, "collect_authored_prs") as m_prs,
+        ):
+            cc.main(["--config", str(config_path), "--token", "ghp_fake"])
+
+        assert m_reviews.call_args[1]["max_items"] == cc._UNLIMITED
+        assert m_issues.call_args[1]["max_items"] == cc._UNLIMITED
+        assert m_prs.call_args[1]["max_items"] == cc._UNLIMITED
 
 
 # ── RateLimiter tests ────────────────────────────────────────────────

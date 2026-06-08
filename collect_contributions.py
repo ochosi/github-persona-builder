@@ -546,9 +546,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="Collect a GitHub user's contributions across an organization.",
     )
     parser.add_argument(
-        "username", help="GitHub username to collect contributions for"
+        "username", nargs="?", help="GitHub username to collect contributions for"
     )
-    parser.add_argument("org", help="GitHub organization to search within")
+    parser.add_argument(
+        "org", nargs="?", help="GitHub organization to search within"
+    )
+    parser.add_argument(
+        "--config",
+        help="Path to a JSON config file produced by setup.py (overrides positional args)",
+    )
     parser.add_argument(
         "--token",
         default=os.environ.get("GITHUB_TOKEN"),
@@ -561,20 +567,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--max-reviews",
         type=int,
-        default=200,
-        help="Max PR reviews to fetch (default: 200)",
+        default=0,
+        help="Max PR reviews to fetch, 0 = all (default: 0)",
     )
     parser.add_argument(
         "--max-issues",
         type=int,
-        default=200,
-        help="Max authored issues to fetch (default: 200)",
+        default=0,
+        help="Max authored issues to fetch, 0 = all (default: 0)",
     )
     parser.add_argument(
         "--max-authored-prs",
         type=int,
-        default=50,
-        help="Max authored PRs to fetch (default: 50)",
+        default=0,
+        help="Max authored PRs to fetch, 0 = all (default: 0)",
     )
     parser.add_argument(
         "--concurrency",
@@ -583,6 +589,77 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Number of parallel workers for fetching item details (default: 4)",
     )
     return parser.parse_args(argv)
+
+
+def load_config(path: str) -> dict:
+    """Load and validate a JSON config file produced by setup.py."""
+    import json
+
+    config_path = Path(path)
+    if not config_path.exists():
+        print(f"Error: config file not found: {path}", file=sys.stderr)
+        sys.exit(1)
+
+    with config_path.open(encoding="utf-8") as f:
+        config = json.load(f)
+
+    for key in ("org", "users"):
+        if key not in config:
+            print(f"Error: config file missing required key '{key}'", file=sys.stderr)
+            sys.exit(1)
+
+    if not config["users"]:
+        print("Error: config file has an empty 'users' list", file=sys.stderr)
+        sys.exit(1)
+
+    return config
+
+
+_UNLIMITED = 10_000
+
+
+def _collect_for_user(
+    g: Github,
+    username: str,
+    org: str,
+    out_dir: Path,
+    *,
+    max_reviews: int = 0,
+    max_issues: int = 0,
+    max_authored_prs: int = 0,
+    concurrency: int = 4,
+):
+    """Run all collectors for a single user.
+
+    A max value of 0 means "no limit" (fetch everything GitHub returns).
+    """
+    for subdir in ("pr-reviews", "issues", "pr-authored"):
+        (out_dir / subdir).mkdir(parents=True, exist_ok=True)
+
+    print(f"Output directory: {out_dir}", flush=True)
+    print(f"User: {username}  Org: {org}", flush=True)
+
+    collect_pr_reviews(
+        g, username, org, out_dir,
+        max_items=max_reviews or _UNLIMITED, concurrency=concurrency,
+    )
+    collect_authored_issues(
+        g, username, org, out_dir,
+        max_items=max_issues or _UNLIMITED, concurrency=concurrency,
+    )
+    collect_authored_prs(
+        g, username, org, out_dir,
+        max_items=max_authored_prs or _UNLIMITED, concurrency=concurrency,
+    )
+
+    pr_review_count = len(list((out_dir / "pr-reviews").glob("*.md")))
+    issue_count = len(list((out_dir / "issues").glob("*.md")))
+    pr_authored_count = len(list((out_dir / "pr-authored").glob("*.md")))
+    print(
+        f"Files on disk: {pr_review_count} PR reviews, {issue_count} issues, "
+        f"{pr_authored_count} authored PRs",
+        flush=True,
+    )
 
 
 def main(argv: list[str] | None = None):
@@ -595,38 +672,57 @@ def main(argv: list[str] | None = None):
         )
         sys.exit(1)
 
-    out_dir = Path(args.output_dir or f"{args.username}-contributions")
-    for subdir in ("pr-reviews", "issues", "pr-authored"):
-        (out_dir / subdir).mkdir(parents=True, exist_ok=True)
-
-    print(f"Output directory: {out_dir}", flush=True)
-    print(f"User: {args.username}  Org: {args.org}", flush=True)
-
     g = Github(auth=Auth.Token(args.token), per_page=100)
 
-    collect_pr_reviews(
-        g, args.username, args.org, out_dir,
-        max_items=args.max_reviews, concurrency=args.concurrency,
-    )
-    collect_authored_issues(
-        g, args.username, args.org, out_dir,
-        max_items=args.max_issues, concurrency=args.concurrency,
-    )
-    collect_authored_prs(
-        g, args.username, args.org, out_dir,
-        max_items=args.max_authored_prs, concurrency=args.concurrency,
-    )
+    if args.config:
+        config = load_config(args.config)
+        org = config["org"]
+        users = config["users"]
+        base_dir = Path(config.get("output_dir", f"{org}-contributions"))
+        max_reviews = config.get("max_reviews", args.max_reviews)
+        max_issues = config.get("max_issues", args.max_issues)
+        max_authored_prs = config.get("max_authored_prs", args.max_authored_prs)
+        concurrency = config.get("concurrency", args.concurrency)
 
-    print(f"\n{'='*60}", flush=True)
-    print("Done!", flush=True)
-    pr_reviews = len(list((out_dir / "pr-reviews").glob("*.md")))
-    issues = len(list((out_dir / "issues").glob("*.md")))
-    pr_authored = len(list((out_dir / "pr-authored").glob("*.md")))
-    print(
-        f"Files on disk: {pr_reviews} PR reviews, {issues} issues, "
-        f"{pr_authored} authored PRs",
-        flush=True,
-    )
+        for i, username in enumerate(users, 1):
+            user_dir = base_dir / username
+            print(f"\n{'#'*60}", flush=True)
+            print(
+                f"  Collecting contributions for {username} "
+                f"({i}/{len(users)})",
+                flush=True,
+            )
+            print(f"{'#'*60}", flush=True)
+            _collect_for_user(
+                g, username, org, user_dir,
+                max_reviews=max_reviews,
+                max_issues=max_issues,
+                max_authored_prs=max_authored_prs,
+                concurrency=concurrency,
+            )
+
+        print(f"\n{'='*60}", flush=True)
+        print("All contributions collected!", flush=True)
+        print(f"Output directory: {base_dir}", flush=True)
+    else:
+        if not args.username or not args.org:
+            print(
+                "Error: provide username and org, or use --config.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+        out_dir = Path(args.output_dir or f"{args.username}-contributions")
+        _collect_for_user(
+            g, args.username, args.org, out_dir,
+            max_reviews=args.max_reviews,
+            max_issues=args.max_issues,
+            max_authored_prs=args.max_authored_prs,
+            concurrency=args.concurrency,
+        )
+
+        print(f"\n{'='*60}", flush=True)
+        print("Done!", flush=True)
 
 
 if __name__ == "__main__":
